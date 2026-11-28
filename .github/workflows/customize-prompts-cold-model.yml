@@ -35,6 +35,11 @@ jobs:
     runs-on: ${{ github.repository_owner != 'manaflow-ai' && 'ubuntu-24.04' || vars.CI_SECRET_SKIP_FLEET != '1' && 'cmux-gcp-secret-jit-x64' || contains(fromJSON('["blacksmith-4vcpu-ubuntu-2404","blacksmith-8vcpu-ubuntu-2404","blacksmith-16vcpu-ubuntu-2404","blacksmith-32vcpu-ubuntu-2404"]'), vars.LINUX_RUNNER) && vars.LINUX_RUNNER || 'blacksmith-4vcpu-ubuntu-2404' }}
     # Allow the tree publication wait (30 min), GitHub retry budget (60 min), and cold agent (60 min).
     timeout-minutes: 165
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
+      id-token: write # The tailnet join for the Claude login pool (.github/actions/claude-pool).
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -49,6 +54,7 @@ jobs:
           sparse-checkout: |
             scripts/ci/gh_budget_wait.sh
             scripts/ci/gh_budget_wait.cjs
+            .github/actions/claude-pool/
           sparse-checkout-cone-mode: false
       - name: Wait through GitHub API rate limits and 5xx in this job
         working-directory: ${{ github.workspace }}
@@ -62,9 +68,25 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          head="$(git rev-parse HEAD)"
-          # The client published for this tree (resolve-exact, as gateway-e2e.yml does), waited for up to 30 minutes.
-          resolved="$(CMUX_TUI_TREE_WAIT_SECONDS=1800 CMUX_TUI_TREE_PUBLISHER_SHA="$head" scripts/cmux-next/pin-cmux-tui.sh resolve-exact)"
+          # The client published for this tree (resolve-exact, as gateway-e2e.yml does). feat-cmux-next takes many
+          # pushes an hour, so the head this job checked out is often superseded before its tree publishes (run
+          # 46127178925: "no cmux-tui artifacts run will publish tree"). A superseded head needs no tree: move to
+          # the newest head (prompts, script and client all come from the same commit) and resolve that, up to 3 times.
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          resolved=""
+          for attempt in 1 2 3; do
+            head="$(git rev-parse HEAD)"
+            if resolved="$(CMUX_TUI_TREE_WAIT_SECONDS=900 CMUX_TUI_TREE_PUBLISHER_SHA="$head" scripts/cmux-next/pin-cmux-tui.sh resolve-exact)"; then
+              break
+            fi
+            resolved=""
+            newest="$(git -c "http.https://github.com/.extraheader=$auth" ls-remote origin refs/heads/feat-cmux-next | cut -f1)"
+            [[ "$newest" =~ ^[0-9a-f]{40}$ && "$newest" != "$head" && "$attempt" -lt 3 ]] || break
+            echo "feat-cmux-next moved from $head to $newest; resolving the newest head (attempt $((attempt + 1)) of 3)"
+            git -c "http.https://github.com/.extraheader=$auth" fetch --depth=1 origin "$newest"
+            git checkout --detach -f "$newest"
+          done
+          [[ -n "$resolved" ]] || { echo "error: no feat-cmux-next head published its cmux-tui tree in 3 attempts" >&2; exit 1; }
           printf '%s\n' "$resolved"
           client_commit="$(sed -n 's/^commit=//p' <<<"$resolved")"
           [[ "$client_commit" =~ ^[0-9a-f]{40}$ ]]
@@ -102,15 +124,25 @@ jobs:
           python3 tests/test_ext_prompt_palette.py
       - name: Install Claude Code
         run: npm install --global --no-fund --no-audit @anthropic-ai/claude-code@2.1.284
+      - name: Reach the Claude login pool
+        id: pool
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: ./.gh-budget-tooling/.github/actions/claude-pool
+        with:
+          oauth-client-id: ${{ vars.CLAUDE_POOL_TS_OIDC_CLIENT_ID }}
+          audience: ${{ vars.CLAUDE_POOL_TS_OIDC_AUDIENCE }}
       - name: Paste every prompt into a cold agent
         timeout-minutes: 60
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_POOL_URL: ${{ steps.pool.outputs.base-url }}
           PROMPTS: ${{ inputs.prompts }}
           MODEL: ${{ inputs.model || 'haiku' }}
         run: |
           set -uo pipefail
+          if [ -n "${CLAUDE_POOL_URL:-}" ]; then export ANTHROPIC_BASE_URL="$CLAUDE_POOL_URL" ANTHROPIC_AUTH_TOKEN=subrouter2; unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY; fi
           picks=()
           for name in $PROMPTS; do picks+=(--recipe "$name"); done
           python3 scripts/cmux-next/ext-recipe-cold-model.py --prompts --headless --json --model "$MODEL" "${picks[@]}" \
