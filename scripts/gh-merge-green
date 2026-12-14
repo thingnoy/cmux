@@ -610,13 +610,16 @@ review_receipt_gate() {
   receipt_err=$(mktemp "${TMPDIR:-/tmp}/gh-merge-green-receipt.XXXXXX")
   tmp_files+=("$receipt_err")
   receipt_out=$(python3 "$script_dir/ci/review_receipt.py" "${receipt_args[@]}" 2>"$receipt_err") || receipt_status=$?
-  if [ "$receipt_status" -eq 3 ]; then
-    refuse_rate_limited "reading the reviews of $ref: $(sed 's/^rate-limited: //' "$receipt_err")"
+  # Exit 4: no SHIP receipt, or reviews unread (slow, rate-limited). Leo, 2026-12-13: "stop ... needing
+  # reviews". Only a review that says wait refuses; GitHub's branch protection is the gate otherwise.
+  if [ "$receipt_status" -eq 4 ] || [ "$receipt_status" -eq 3 ]; then
+    printf 'note: no review receipt needed for %s: %s\n' "$ref" "$(head -c 400 "$receipt_err")" >&2
+    return 0
   fi
   if [ "$receipt_status" -ne 0 ]; then
     refuse \
       "not merged: $ref: $(cat "$receipt_err")" \
-      'get an independent review of the exact head and post its receipt (after a base merge, of the new head); --override cannot waive the review receipt'
+      'a review on this head says wait: answer it, or post a newer SHIP of the exact head; --override cannot waive a review that says wait'
   fi
   printf 'note: review receipt on %s: %s\n' "$sha" "${receipt_out#receipt=}" >&2
 }
@@ -935,10 +938,13 @@ fi
 # The newest check run of each name, but a completed skipped run never replaces an older one of
 # that name: a skip is no verdict (2026-11-09: a same-tree dispatch of cmux-next.yml on #39027's
 # branch posted newer skipped runs of every job it did not run, which hid an older red). A name
-# with only skipped runs stays skipped.
+# with only skipped runs stays skipped. A cancelled run is no verdict either: when a workflow's concurrency
+# group cancels a run that a newer run of it at the same head replaced, the newer run's skipped job stands
+# (cmuxterm-hq#56878, #56882, #56940, 2026-12-13: an older cancelled 'Agent guard tests' refused heads whose
+# newest run passed). Of two no-verdict runs the newer stands, so a newer cancel still refuses.
 if ! runs=$(jq -r '
   (map(.check_runs) | add)
-  | sort_by(.name, (if .status == "completed" and .conclusion == "skipped" then 0 else 1 end), (.id // 0))
+  | sort_by(.name, (if .status == "completed" and (.conclusion == "skipped" or .conclusion == "cancelled") then 0 else 1 end), (.id // 0))
   | group_by(.name)[]
   | last
   | [.name,.status,(.conclusion // "")]
@@ -1203,6 +1209,10 @@ if [ "$has_ci" -eq 0 ]; then
   fi
   all_verdicts="$runs"$'\n'"$statuses"
   reported=0
+  # 2026-12-13, cmuxterm-hq#56795: a check still running listed before a completed red was named
+  # as the reason ("'Skill test scope' is in_progress") while the waiter had ended on the red.
+  # A completed red refuses whatever the order; a pending check is named only when nothing failed.
+  first_pending=''
   while IFS=$'\t' read -r name st co; do
     [ -n "$name" ] || continue
     reported=$((reported + 1))
@@ -1215,10 +1225,8 @@ if [ "$has_ci" -eq 0 ]; then
       continue
     fi
     if [ "$st" != completed ]; then
-      gate_pending \
-        "not green: '$name' is $st/$co on $sha (no ci-status workflow on base $base)" \
-        "wait for or repair '$name'; every reported exact-head check must complete without the aggregate workflow"
-      return 0
+      [ -n "$first_pending" ] || first_pending=$name$'\t'$st$'\t'$co
+      continue
     fi
     case "$co" in
       success|neutral|skipped) ;;
@@ -1240,6 +1248,13 @@ if [ "$has_ci" -eq 0 ]; then
         ;;
     esac
   done <<<"$all_verdicts"
+  if [ -n "$first_pending" ]; then
+    IFS=$'\t' read -r name st co <<<"$first_pending"
+    gate_pending \
+      "not green: '$name' is $st/$co on $sha (no ci-status workflow on base $base)" \
+      "wait for or repair '$name'; every reported exact-head check must complete without the aggregate workflow"
+    return 0
+  fi
   if [ "$reported" -eq 0 ]; then
     gate_pending \
       "not green: no checks have reported on $sha" \
@@ -1804,8 +1819,8 @@ merged_tree_checks() {
 merged_tree_gate
 review_receipt_gate final
 if [ "$dry_run" -eq 1 ]; then
-  printf 'dry-run: every gate passes for %s at %s; would run: gh pr merge %s --repo %s --match-head-commit %s%s\n' \
-    "$ref" "$sha" "$num" "$repo" "$sha" "$(printf ' %q' "$@")"
+  printf 'dry-run: every gate passes for %s at %s; would run: cmux-gh land %s#%s --sha %s\n' \
+    "$ref" "$sha" "$repo" "$num" "$sha"
   [ -z "$trust_fork_head" ] || echo "dry-run: would first comment merge-source-trust for $trust_fork_head" >&2
   [ -z "$override_reason" ] || echo "dry-run: would first comment merge-override: $override_reason" >&2
   outcome='dry-run passed'
@@ -1892,32 +1907,22 @@ if [ -n "$current_state" ] && [ "$current_state" != open ]; then
     'reopen the pull request, then retry'
 fi
 
-rest_merge_method() {
-  local method='' arg
-  while [ "$#" -gt 0 ]; do
-    arg="$1"
-    case "$arg" in
-      --squash|--merge|--rebase)
-        [ -z "$method" ] || return 1
-        method="${arg#--}"
-        ;;
-      --match-head-commit)
-        [ "$#" -ge 2 ] && [ "$2" = "$sha" ] || return 1
-        shift
-        ;;
-      --match-head-commit=*)
-        [ "${arg#*=}" = "$sha" ] || return 1
-        ;;
-      *)
-        return 1
-        ;;
-    esac
-    shift
-  done
-  [ -n "$method" ] || method=squash
-  printf '%s\n' "$method"
-}
-
+# Every merge goes through `cmux-gh land OWNER/REPO#N --sha HEAD`: land_judge (Leo holds, reds, conflicts) plus the
+# controller's row check, pinned to the head every gate above judged; a pinned land merges now or is refused, never
+# queued (Leo, 2026-12-11: "do not queue for those. do not ever queue."). Never GitHub's merge itself: no `gh pr merge`
+# of its own (checked only by the gh shim) and no REST merge PUT (tools/direct_merge_guard.py in cmux-infra refuses
+# both in agent shells). Run through gh() above, so a busy slot or an expired hub wait is asked again. The land picks
+# the repository's merge method: --squash/--merge/--rebase/--delete-branch/--subject/--body are not passed on.
+# GH_MERGE_GREEN_LANDER: tests' stand-in. Detector: tests/test_gh_merge_green.py
+# test_the_merge_goes_only_through_cmux_gh_land_pinned.
+lander=${GH_MERGE_GREEN_LANDER:-$(type -P cmux-gh || true)}
+if [ -z "$lander" ]; then
+  refuse "not merged: $ref: no cmux-gh on this host, and gh-merge-green merges only through cmux-gh land" \
+    "install cmux-gh (or run cmux-gh land $ref --sha $sha on a host that has it)"
+fi
+if [ "$#" -gt 0 ] && [ "$*" != --squash ]; then
+  printf 'note: %s: merge flags (%s) are not passed on: cmux-gh land merges with the repository'"'"'s method\n' "$ref" "$*" >&2
+fi
 merge_error_file=$(mktemp "${TMPDIR:-/tmp}/gh-merge-green-graphql.XXXXXX")
 # A land refusal only because the merge lints are still running detached is a wait, not a verdict: cmux-infra#6960 at
 # f050c502 (2026-12-13 11:48Z) refused on "checks still running ... merge lints ... running detached ... for 12 s;
@@ -1967,7 +1972,7 @@ merge_lint_nap() {  # $1: first|last; prints the seconds to sleep, or fails when
   [ "$nap" -le "$left" ] || nap=$left
   printf '%s\n' "${GH_MERGE_GREEN_LINT_NAP_S:-$nap}"
 }
-merge_once() { gh pr merge "$num" --repo "$repo" --match-head-commit "$sha" "$@" 2>"$merge_error_file"; }
+merge_once() { gh_bin="$lander" gh land "$repo#$num" --sha "$sha" 2>"$merge_error_file"; }
 lint_tries_max=${GH_MERGE_GREEN_LINT_TRIES:-8}
 merge_lint_verdict() {  # prints the verdict file prefix the refusal names on this host (the judge elides it with ...), or nothing
   local prefix
@@ -1983,7 +1988,8 @@ merge_lint_pause() {  # $1: first|last; waits out a running lint (its verdict fi
     "$ref" "$sha" "$nap" >&2
   prefix=$(merge_lint_verdict || true)
   until_s=$(( $(date +%s) + nap ))
-  while [ "$(date +%s)" -lt "$until_s" ]; do
+  local now step
+  while now=$(date +%s); [ "$now" -lt "$until_s" ]; do
     if [ -n "$prefix" ]; then
       # Only a verdict kept after this refusal: one kept before it was there for the judge to read already.
       verdict=$(find "$(dirname "$prefix")" -maxdepth 1 -name "$(basename "$prefix")*.json" -newer "$merge_error_file" \
@@ -1993,7 +1999,9 @@ merge_lint_pause() {  # $1: first|last; waits out a running lint (its verdict fi
         return 0
       fi
     fi
-    sleep 5
+    step=$(( until_s - now ))  # poll each 5 s, never past the nap's end (review F2 on cmux#82475)
+    [ "$step" -gt 5 ] && step=5
+    sleep "$step"
   done
 }
 merge_waiting_out_lints() {
@@ -2008,24 +2016,7 @@ merge_waiting_out_lints() {
   return 1
 }
 if ! merge_waiting_out_lints "$@"; then
-  if graphql_quota_error "$merge_error_file"; then
-    # Handled here: only the REST merge's own rate limit (gh() records it) makes this a rate limit.
-    fallback_answered
-    if ! merge_method=$(rest_merge_method "$@" --match-head-commit "$sha"); then
-      rm -f "$merge_error_file"
-      refuse \
-        "not green: GraphQL merge was rate-limited and REST fallback has unsupported merge flags" \
-        'retry after the GraphQL quota resets, or use only --squash, --merge, or --rebase'
-    fi
-    if ! merge_response=$(gh api --method PUT "repos/$repo/pulls/$num/merge" \
-        -f "sha=$sha" -f "merge_method=$merge_method" 2>"$merge_error_file") || \
-       ! jq -e '.merged == true and (.sha // "") != ""' <<<"$merge_response" >/dev/null 2>&1; then
-      rm -f "$merge_error_file"
-      refuse \
-        "not green: GraphQL merge was rate-limited and REST merge failed for $ref" \
-        'restore GitHub API access, then retry the same exact head'
-    fi
-  else
+  {
     merge_error=$(cat "$merge_error_file")
     rm -f "$merge_error_file"
     # The shim's own lines ("gh-quota: waiting up to 80s for the gh hub ...", "... is chat-only ...", "...: still
@@ -2076,11 +2067,11 @@ if ! merge_waiting_out_lints "$@"; then
       exit 75
     else
       refuse_with_details \
-        "not merged: gh pr merge refused $ref at $sha: ${merge_reason:-no error text}" \
+        "not merged: cmux-gh land refused $ref at $sha: ${merge_reason:-no error text}" \
         "$merge_error" \
-        'repair what gh pr merge names, then retry the exact head'
+        'repair what cmux-gh land names, then retry the exact head'
     fi
-  fi
+  }
 fi
 rm -f "$merge_error_file"
 outcome=merged

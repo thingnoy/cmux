@@ -802,6 +802,14 @@ OWNED_RUNNERS_KEY = "owned_runners"
 # Pages a roster listing may read here (100 runners a page): the owned pool holds about 700 runners and has held
 # 3,900, and the roster's default 5 pages would make the idle count a sample in arbitrary order.
 OWNED_ROSTER_MAX_PAGES = 50
+# Runner groups Blacksmith manages ("Blacksmith runners ...", "Blacksmith scale sets - ..."): their runners carry
+# only Blacksmith's labels, never an owned one, so the owned roster does not read them. On 2026-12-14 they were
+# 1,708 of the 2,811 runners visible to cmux and 33 of the 48 group pages a sweep read on the routing App's hour.
+BLACKSMITH_GROUP = re.compile(r"Blacksmith ")
+
+
+def not_owned_group(group: Mapping[str, Any]) -> bool:
+    return bool(BLACKSMITH_GROUP.match(str(group.get("name") or "")))
 
 
 def owned_linux_idle(runners: Iterable[Mapping[str, Any]]) -> dict[str, dict[str, int]]:
@@ -831,7 +839,7 @@ def attach_owned_idle(snapshot: dict[str, Any], token: str | None, repo: str, *,
         return
     try:
         counts = owned_linux_idle(roster.roster(fetch or roster.gh_fetch(str(token)), repo,
-                                                 max_pages=OWNED_ROSTER_MAX_PAGES))
+                                                 max_pages=OWNED_ROSTER_MAX_PAGES, skip_group=not_owned_group))
     except Exception as error:  # noqa: BLE001 - an unread roster keeps the queue-only rule
         snapshot[OWNED_RUNNERS_KEY] = {"error": str(error)[:300]}
         print(f"queue-janitor: owned runner roster: {error}", file=sys.stderr)
@@ -1402,6 +1410,7 @@ def pool_load_snapshot(
         "pools": dict(sorted(pools.items())),
         "running": dict(sorted(running.items())),
         LABEL_STARTED_KEY: label_started(runs, jobs_by_run),
+        NEED_KEY: need_queues(runs, jobs_by_run, now=now),
         "settings": dict(settings or {}),
     }
 
@@ -1409,6 +1418,35 @@ def pool_load_snapshot(
 # The snapshot's map of each owned, lane or paid runner label to when a runner
 # last took a job that asked for exactly that label, among the in-flight runs listed (label_started()).
 LABEL_STARTED_KEY = "label_started"
+# A controller need-class label (cmux-need-<words>, runner_pools.NEED_LABEL) and the snapshot key its queue goes under:
+# runner_pools.py marks one dead that started nothing for 15 min while a job waited (its controller's host down).
+# Kept apart from `pools`, whose readers each assume a macOS, lane or paid label.
+NEED_LABEL = re.compile(r"^cmux-need-[a-z0-9]+(?:-[a-z0-9]+)*$")
+NEED_KEY = "need"
+
+
+def need_queues(runs: Sequence[Mapping[str, Any]], jobs_by_run: Mapping[int, Sequence[Mapping[str, Any]]], *,
+                now: dt.datetime) -> dict[str, dict[str, int]]:
+    """Each need label's queued and running jobs and its oldest wait in whole minutes, from the jobs listed."""
+    out: dict[str, dict[str, int]] = {}
+    oldest: dict[str, dt.datetime] = {}
+    for run in runs:
+        for job in jobs_by_run.get(run.get("id"), ()):
+            status = job.get("status")
+            if status not in POOL_QUEUED_JOB_STATUSES and status not in RUNNING_JOB_STATUSES:
+                continue
+            for label in sorted({str(item) for item in job.get("labels") or () if NEED_LABEL.fullmatch(str(item))}):
+                entry = out.setdefault(label, {"queued": 0, "running": 0, "oldest_queued_minutes": 0})
+                if status in RUNNING_JOB_STATUSES:
+                    entry["running"] += 1
+                    continue
+                entry["queued"] += 1
+                created = parse_time(job.get("created_at"))
+                if created and (label not in oldest or created < oldest[label]):
+                    oldest[label] = created
+    for label, created in oldest.items():
+        out[label]["oldest_queued_minutes"] = max(0, int((now - created).total_seconds() // 60))
+    return dict(sorted(out.items()))
 
 
 def label_started(runs: Sequence[Mapping[str, Any]],
@@ -1435,7 +1473,8 @@ def label_started(runs: Sequence[Mapping[str, Any]],
             for label in {str(item) for item in job.get("labels") or ()}:
                 if not (owned_pool(label) or LANE_LABEL.fullmatch(label) or version_free(label)
                         or "macos" in label.lower()
-                        or rescue.BLACKSMITH_PORTABLE_LABEL.fullmatch(label) or label in OWNED_POOL_LEAD_LINUX):
+                        or rescue.BLACKSMITH_PORTABLE_LABEL.fullmatch(label) or label in OWNED_POOL_LEAD_LINUX
+                        or NEED_LABEL.fullmatch(label)):
                     continue
                 if label not in newest or started > newest[label]:
                     newest[label] = started
