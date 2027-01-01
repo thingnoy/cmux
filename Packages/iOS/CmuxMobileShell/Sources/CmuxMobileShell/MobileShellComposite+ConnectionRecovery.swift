@@ -248,6 +248,14 @@ extension MobileShellComposite {
         }
     }
 
+    /// The active recovery attempt has installed its replacement client, so
+    /// the live session belongs to the attempt rather than to its source.
+    var connectionRecoveryReplacementIsInstalled: Bool {
+        guard connectionRecoveryOwner.isRedialingOrValidating else { return false }
+        return connectionRecoveryOwner.isValidatingReplacement
+            || connectionRecoveryOwner.activeAttempt?.sourceConnectionGeneration != connectionGeneration
+    }
+
     func recoverClosedControlSession(
         trigger: RecoveryTrigger,
         expectedClient: MobileCoreRPCClient
@@ -259,9 +267,7 @@ extension MobileShellComposite {
         }
 
         if connectionRecoveryOwner.isRedialingOrValidating {
-            let replacementIsInstalled = connectionRecoveryOwner.isValidatingReplacement
-                || connectionRecoveryOwner.activeAttempt?.sourceConnectionGeneration != connectionGeneration
-            guard replacementIsInstalled else { return }
+            guard connectionRecoveryReplacementIsInstalled else { return }
             guard failConnectionRecoveryReplacement(failure: .connectionClosed) else { return }
             connectionState = .disconnected
             macConnectionStatus = .unavailable
