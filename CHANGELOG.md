@@ -17,6 +17,7 @@ All notable changes to cmux are documented here.
 - The CLI reference matches this build ([#20817](https://github.com/manaflow-ai/cmux/pull/20817))
 
 ### Fixed
+- The iPhone app no longer drops a working Mac connection when a reconnect waits 90 seconds for its event stream, which caused a reconnect loop ([thingnoy/cmux#3](https://github.com/thingnoy/cmux/pull/3))
 - A paused Cloud machine that something wakes is paused again within minutes ([#21638](https://github.com/manaflow-ai/cmux/pull/21638), [#21651](https://github.com/manaflow-ai/cmux/pull/21651))
 - Closing a Cloud terminal view no longer kills its process ([#15851](https://github.com/manaflow-ai/cmux/pull/15851))
 - Cloud terminals fit their pane after a reconnect or resize, and no longer restore blank ([#20944](https://github.com/manaflow-ai/cmux/pull/20944), [#16659](https://github.com/manaflow-ai/cmux/pull/16659))
