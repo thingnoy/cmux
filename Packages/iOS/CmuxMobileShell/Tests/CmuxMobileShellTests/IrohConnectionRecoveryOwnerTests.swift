@@ -707,6 +707,40 @@ extension ReconnectRouteSelectionTests {
         #expect(fixture.store.connectionState == .disconnected)
     }
 
+    @Test func repairStreamEndDuringValidationResubscribesOnTheSameClient() async throws {
+        // Production Iroh transports report native closure; the fixture must
+        // expose it so a failed subscribe start is repaired, not redialed.
+        let fixture = try await makeRecoveryOwnerFixture(observesTransportLiveness: true)
+        defer { fixture.release() }
+        let subscribe = "mobile.events.subscribe"
+
+        #expect(await fixture.store.reconnectActiveMacIfAvailable(stackUserID: "user-1"))
+        #expect(try await pollUntil { fixture.store.lastSuccessfulTerminalSubscription != nil })
+        let firstClient = try #require(fixture.store.remoteClient)
+        let settledSubscribes = await fixture.router.count(of: subscribe)
+        // The replacement's first subscribe start fails on an open transport,
+        // and the reply to the repair that follows it never arrives.
+        await fixture.router.failSubscribeRequest(number: settledSubscribes + 1)
+        await fixture.router.holdSubscribeRequest(number: settledSubscribes + 2)
+
+        await try #require(fixture.box.get()).close()
+
+        await fixture.router.waitForCount(of: subscribe, atLeast: settledSubscribes + 2)
+        let replacement = try #require(fixture.store.remoteClient)
+        #expect(replacement !== firstClient)
+        #expect(fixture.store.connectionRecoveryOwner.isValidatingReplacement)
+
+        // The session tears its stream down; the client stays installed and
+        // redials on its next request.
+        await try #require(fixture.box.get()).close()
+
+        await fixture.router.waitForCount(of: subscribe, atLeast: settledSubscribes + 3)
+        #expect(try await pollUntil { !fixture.store.connectionRecoveryOwner.isActive })
+        #expect(fixture.store.connectionRecoveryOwner.phase == .idle)
+        #expect(fixture.store.connectionState == .connected)
+        #expect(fixture.store.remoteClient === replacement)
+    }
+
     @Test func immediateValidatedRecoveryEmitsSuccessExactlyOnce() async throws {
         let log = DiagnosticLog(capacity: 32, role: .mobileClient)
         let store = MobileShellComposite(diagnosticLog: log)
