@@ -15111,6 +15111,16 @@ public final class MobileShellComposite: MobileTerminalOutputSinking {
         guard recoversConnectionOnFailure else {
             terminalSubscriptionStartTask?.cancel()
             terminalSubscriptionStartTask = nil
+            if connectionRecoveryOwner.isValidatingReplacement {
+                // Validation completes only on a subscribe ack. Without a
+                // listener the attempt can exit only through its deadline,
+                // which drops a client that redials on its next request.
+                resyncTerminalOutput(
+                    reason: "event_subscription_repair",
+                    restartEventStream: true,
+                    recoversConnectionOnSubscriptionFailure: false
+                )
+            }
             return
         }
         if terminalSubscriptionStartTask != nil {
